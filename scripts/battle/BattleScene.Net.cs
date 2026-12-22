@@ -65,6 +65,15 @@ public partial class BattleScene
     private PlayerId NetSideOfActor(int actor) =>
         actor == LanSession.LocalActor ? PlayerId.Player : PlayerId.Enemy;
 
+    /// <summary>按 UnitId 精确解析发起单位；UnitId=0 的旧协议回退到按坐标查找。</summary>
+    private UnitInst ResolveNetUnit(NetIntent it, PlayerId side, HexCoord at)
+    {
+        if (it.UnitId > 0)
+            return _state.Units.FirstOrDefault(u =>
+                u.Id == it.UnitId && u.Owner == side && u.Alive && u.Coord == at);
+        return _state.UnitsAt(at).FirstOrDefault(u => u.Owner == side && u.Alive);
+    }
+
     // ─────────────────────────── 开局 ───────────────────────────
 
     /// <summary>主机生成开局配置（地图/难度/双方卡组/基地等级/随机种子）。</summary>
@@ -292,6 +301,9 @@ public partial class BattleScene
         // 出牌/攻击演出期间先排队，避免选择动作在待选状态建立前被判定
         if (_netBusy)
         {
+            // 同一客户端 LocalSeq 在忙碌期间重发时不能重复入队；否则重连补发会执行两次。
+            if (it.LocalSeq > 0 && _netPending.Any(p => p.A == it.A && p.LocalSeq == it.LocalSeq))
+                return;
             it.NeedsValidation = true;
             _netPending.Enqueue(it);
             return;
@@ -307,7 +319,7 @@ public partial class BattleScene
             return;
         }
 
-        _netLastClientSeq = Mathf.Max(_netLastClientSeq, it.Seq);
+        _netLastClientSeq = Mathf.Max(_netLastClientSeq, it.LocalSeq);
         _netBattle.BroadcastApplied(it);
         ExecuteNetIntent(it);
     }
@@ -316,14 +328,16 @@ public partial class BattleScene
     {
         _netLastRxMsec = Time.GetTicksMsec();
 
-        // 主机确认后清掉待重发队列（含之前所有更小序号）
-        if (!LanSession.IsHost && it.A == LanSession.LocalActor && it.LocalSeq > 0)
-            LanSession.PendingIntents.RemoveAll(x => x.LocalSeq <= it.LocalSeq);
+        // 对端断开、连接失败也用 null 走这里；必须先判空再访问字段。
         if (it == null)
         {
             OnNetPeerLost();
             return;
         }
+
+        // 主机确认后清掉待重发队列（含之前所有更小序号）
+        if (!LanSession.IsHost && it.A == LanSession.LocalActor && it.LocalSeq > 0)
+            LanSession.PendingIntents.RemoveAll(x => x.LocalSeq <= it.LocalSeq);
 
         if (it.Seq <= _netLastSeq)
             return;
@@ -540,21 +554,47 @@ public partial class BattleScene
                 if (card.KindEnum == CardKind.Unit)
                     _state.PlayUnitCard(st, card.Id, to, out _);
                 else
-                    _state.PlayGlobalCard(st, card.Id, to, out _);
+                    _state.PlayGlobalCard(st, card.Id, it.NoTarget ? (HexCoord?)null : to, out _);
                 _state.PlayIndex = -1;
+                break;
+            }
+
+            case NetIntentType.CardChoice:
+            {
+                ApplyCardChoice(st, it.Choice, it.Picks);
+                break;
+            }
+
+            case NetIntentType.HandReorder:
+                _state.MoveCardInHand(st, it.Hand, it.ToHand);
+                break;
+
+            case NetIntentType.ExtraFire:
+            {
+                BuildingInst extraBuilding = _state.BuildingAt(to);
+                if (extraBuilding != null)
+                    _state.TryExtraFire(extraBuilding, out _);
+                break;
+            }
+
+            case NetIntentType.ProduceToggle:
+            {
+                BuildingInst producer = _state.BuildingAt(to);
+                if (producer != null && producer.Owner == side)
+                    producer.ProduceEnabled = it.Produce;
                 break;
             }
 
             case NetIntentType.Move:
             {
-                UnitInst u = _state.UnitsAt(from).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, from);
                 if (u != null) _state.TryMove(u, to, out _);
                 break;
             }
 
             case NetIntentType.Attack:
             {
-                UnitInst u = _state.UnitsAt(from).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, from);
                 if (u != null) _state.PerformAttack(u, to);
                 break;
             }
@@ -576,21 +616,21 @@ public partial class BattleScene
 
             case NetIntentType.Dive:
             {
-                UnitInst u = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, to);
                 if (u != null) _state.ToggleSubmarineDive(u, out _);
                 break;
             }
 
             case NetIntentType.Radar:
             {
-                UnitInst u = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, to);
                 if (u != null) _state.UseCarrierRadar(u, out _, out _);
                 break;
             }
 
             case NetIntentType.CarrierSpawn:
             {
-                UnitInst u = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, to);
                 if (u != null) _state.TryCarrierSpawn(u, it.Card, out _);
                 break;
             }
@@ -690,6 +730,9 @@ public partial class BattleScene
             LanSession.SetHostLocked(true);
         if (payload.ClientSeqBase > LanSession.ClientSeq)
             LanSession.ClientSeq = payload.ClientSeqBase;   // 接着主机已处理的序号继续
+
+        // 主机已处理并写入历史的动作不再补发，避免重连后重复执行。
+        LanSession.PendingIntents.RemoveAll(x => x.LocalSeq <= payload.ClientSeqBase);
 
         NetResumeStore.Pending = payload;
         LanSession.Config = payload.Config;
@@ -1029,7 +1072,7 @@ public partial class BattleScene
                 return true;
 
             case "retain":
-                if (!_state.PendingRetainPick || picks.Length != 2)
+                if (!_state.PendingRetainPick || picks.Length < 1 || picks.Length > 2)
                 {
                     why = "保留选择数量无效";
                     return false;
@@ -1160,7 +1203,7 @@ public partial class BattleScene
 
             case NetIntentType.Move:
             {
-                UnitInst u = _state.UnitsAt(from).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, from);
                 if (u == null)
                 {
                     if (OS.GetCmdlineUserArgs().Contains("--anim-log"))
@@ -1181,7 +1224,7 @@ public partial class BattleScene
 
             case NetIntentType.Attack:
             {
-                UnitInst u = _state.UnitsAt(from).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, from);
                 if (u == null)
                 {
                     why = "没有可攻击的单位";
@@ -1301,7 +1344,7 @@ public partial class BattleScene
 
             case NetIntentType.Dive:
             {
-                UnitInst u = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, to);
                 if (u == null || u.DefId != "submarine")
                 {
                     why = "没有可切换的潜水艇";
@@ -1319,7 +1362,7 @@ public partial class BattleScene
 
             case NetIntentType.Radar:
             {
-                UnitInst u = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, to);
                 if (u == null || u.DefId != "carrier")
                 {
                     why = "没有航空母舰";
@@ -1337,7 +1380,7 @@ public partial class BattleScene
 
             case NetIntentType.CarrierSpawn:
             {
-                UnitInst u = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                UnitInst u = ResolveNetUnit(it, side, to);
                 if (u == null || u.DefId != "carrier")
                 {
                     why = "没有航空母舰";
@@ -1345,6 +1388,51 @@ public partial class BattleScene
                 }
 
                 return _state.CanCarrierSpawn(u, it.Card, out why);
+            }
+
+            case NetIntentType.HandReorder:
+            {
+                if (it.Hand < 0 || it.Hand >= st.Hand.Count ||
+                    it.ToHand < 0 || it.ToHand >= st.Hand.Count)
+                {
+                    why = "手牌换位下标无效";
+                    return false;
+                }
+                return true;
+            }
+
+            case NetIntentType.ExtraFire:
+            {
+                BuildingInst b = _state.BuildingAt(to);
+                if (b == null || b.Owner != side || b.IsDead || b.Def == null ||
+                    b.Def.ExtraFireCost <= 0 || b.Def.AttackRange <= 0)
+                {
+                    why = "这座建筑不能额外开火";
+                    return false;
+                }
+                if (b.ExtraFired)
+                {
+                    why = "本回合已经额外开过炮了";
+                    return false;
+                }
+                if (st.Gold < b.Def.ExtraFireCost)
+                {
+                    why = $"金币不足，额外开火需要 {b.Def.ExtraFireCost}$";
+                    return false;
+                }
+                return true;
+            }
+
+            case NetIntentType.ProduceToggle:
+            {
+                BuildingInst b = _state.BuildingAt(to);
+                if (b == null || b.Owner != side || b.IsDead ||
+                    !BattleState.IsCardProducer(b.DefId))
+                {
+                    why = "这座建筑不能切换产卡";
+                    return false;
+                }
+                return true;
             }
 
             case NetIntentType.EndTurn:
@@ -1402,13 +1490,13 @@ public partial class BattleScene
 
             case NetIntentType.Move:
             case NetIntentType.Attack:
-                actorUnit = _state.UnitsAt(from).FirstOrDefault(x => x.Owner == side && x.Alive);
+                actorUnit = ResolveNetUnit(it, side, from);
                 break;
 
             case NetIntentType.Dive:
             case NetIntentType.Radar:
             case NetIntentType.CarrierSpawn:
-                actorUnit = _state.UnitsAt(to).FirstOrDefault(x => x.Owner == side && x.Alive);
+                actorUnit = ResolveNetUnit(it, side, to);
                 break;
             case NetIntentType.EndTurn:
                 if (local)
@@ -1496,6 +1584,9 @@ public partial class BattleScene
                             string.IsNullOrEmpty(why) ? "动作顺序无效" : why);
                         continue;
                     }
+
+                    // 排队期间未更新序号，成功验证后必须补记客户端 LocalSeq。
+                    _netLastClientSeq = Mathf.Max(_netLastClientSeq, pending.LocalSeq);
                 }
             }
 
@@ -1550,6 +1641,10 @@ public partial class BattleScene
             GD.Print($"[NetFx] apply {it.Type} skip={skipImpactVfx} t={Time.GetTicksMsec()}");
 
         PlayerState st = _state.StateOf(side);
+        if (it.Type is NetIntentType.Move or NetIntentType.Attack)
+            actorUnit = ResolveNetUnit(it, side, from);
+        else if (it.Type is NetIntentType.Dive or NetIntentType.Radar or NetIntentType.CarrierSpawn)
+            actorUnit = ResolveNetUnit(it, side, to);
 
         switch (it.Type)
         {
@@ -1578,6 +1673,29 @@ public partial class BattleScene
             case NetIntentType.CardChoice:
             {
                 ApplyCardChoice(st, it.Choice, it.Picks);
+                break;
+            }
+
+            case NetIntentType.HandReorder:
+                _state.MoveCardInHand(st, it.Hand, it.ToHand);
+                break;
+
+            case NetIntentType.ExtraFire:
+            {
+                BuildingInst extraBuilding = _state.BuildingAt(to);
+                if (extraBuilding != null)
+                {
+                    _state.TryExtraFire(extraBuilding, out _);
+                    PlayCounterEffects();
+                }
+                break;
+            }
+
+            case NetIntentType.ProduceToggle:
+            {
+                BuildingInst producer = _state.BuildingAt(to);
+                if (producer != null && producer.Owner == side)
+                    producer.ProduceEnabled = it.Produce;
                 break;
             }
 
@@ -1647,6 +1765,8 @@ public partial class BattleScene
             _netLocalDeployPending = false;
 
         if (local && it.Type == NetIntentType.Deploy && HasPendingCardChoice)
+            OpenPendingCardChoiceForLocal();
+        if (local && it.Type == NetIntentType.CardChoice && HasPendingCardChoice)
             OpenPendingCardChoiceForLocal();
 
         PlayIntentVisuals(it, side, local, to, from, actorUnit, deployCard, hasHandRect, handRect,
@@ -1883,6 +2003,19 @@ public partial class BattleScene
                 break;
             }
 
+            case NetIntentType.ExtraFire:
+            {
+                _map.FlashCell(to, new Color("FF6A4D"));
+                BuildingInst b = _state.BuildingAt(to);
+                if (b != null)
+                    AudioManager.PlayAttack(b.DefId);
+                break;
+            }
+
+            case NetIntentType.ProduceToggle:
+            case NetIntentType.HandReorder:
+                break;
+
             case NetIntentType.Surrender:
                 AudioManager.PlayDefeat();
                 break;
@@ -1963,7 +2096,7 @@ public partial class BattleScene
         return true;
     }
 
-    private bool NetSendMove(HexCoord from, HexCoord to)
+    private bool NetSendMove(HexCoord from, HexCoord to, int unitId = 0)
     {
         if (!NetMode)
             return false;
@@ -1971,11 +2104,11 @@ public partial class BattleScene
         if (NetBlockIfNotMyTurn())
             return true;
 
-        NetSendLocal(NetIntent.Move(NetLocalActor, from, to));
+        NetSendLocal(NetIntent.Move(NetLocalActor, unitId, from, to));
         return true;
     }
 
-    private bool NetSendAttack(HexCoord from, HexCoord target)
+    private bool NetSendAttack(HexCoord from, HexCoord target, int unitId = 0)
     {
         if (!NetMode)
             return false;
@@ -1983,7 +2116,7 @@ public partial class BattleScene
         if (NetBlockIfNotMyTurn())
             return true;
 
-        NetSendLocal(NetIntent.Attack(NetLocalActor, from, target));
+        NetSendLocal(NetIntent.Attack(NetLocalActor, unitId, from, target));
         return true;
     }
 
@@ -1999,7 +2132,7 @@ public partial class BattleScene
         return true;
     }
 
-    private bool NetSendDive(HexCoord at)
+    private bool NetSendDive(HexCoord at, int unitId = 0)
     {
         if (!NetMode)
             return false;
@@ -2007,11 +2140,11 @@ public partial class BattleScene
         if (NetBlockIfNotMyTurn())
             return true;
 
-        NetSendLocal(NetIntent.Dive(NetLocalActor, at));
+        NetSendLocal(NetIntent.Dive(NetLocalActor, unitId, at));
         return true;
     }
 
-    private bool NetSendRadar(HexCoord at)
+    private bool NetSendRadar(HexCoord at, int unitId = 0)
     {
         if (!NetMode)
             return false;
@@ -2019,11 +2152,11 @@ public partial class BattleScene
         if (NetBlockIfNotMyTurn())
             return true;
 
-        NetSendLocal(NetIntent.Radar(NetLocalActor, at));
+        NetSendLocal(NetIntent.Radar(NetLocalActor, unitId, at));
         return true;
     }
 
-    private bool NetSendCarrierSpawn(HexCoord at, string cardId)
+    private bool NetSendCarrierSpawn(HexCoord at, string cardId, int unitId = 0)
     {
         if (!NetMode)
             return false;
@@ -2031,7 +2164,7 @@ public partial class BattleScene
         if (NetBlockIfNotMyTurn())
             return true;
 
-        NetSendLocal(NetIntent.CarrierSpawn(NetLocalActor, at, cardId));
+        NetSendLocal(NetIntent.CarrierSpawn(NetLocalActor, unitId, at, cardId));
         return true;
     }
     private bool NetSendBuild(string defId, HexCoord coord)
@@ -2055,6 +2188,36 @@ public partial class BattleScene
             return true;
 
         NetSendLocal(NetIntent.BuildingOp(NetLocalActor, type, coord));
+        return true;
+    }
+
+    private bool NetSendHandReorder(int from, int to)
+    {
+        if (!NetMode)
+            return false;
+        if (NetBlockIfNotMyTurn())
+            return true;
+        NetSendLocal(NetIntent.HandReorder(NetLocalActor, from, to));
+        return true;
+    }
+
+    private bool NetSendExtraFire(HexCoord coord)
+    {
+        if (!NetMode)
+            return false;
+        if (NetBlockIfNotMyTurn())
+            return true;
+        NetSendLocal(NetIntent.ExtraFire(NetLocalActor, coord));
+        return true;
+    }
+
+    private bool NetSendProduceToggle(HexCoord coord, bool enabled)
+    {
+        if (!NetMode)
+            return false;
+        if (NetBlockIfNotMyTurn())
+            return true;
+        NetSendLocal(NetIntent.ProduceToggle(NetLocalActor, coord, enabled));
         return true;
     }
 
@@ -2278,7 +2441,7 @@ public partial class BattleScene
                     HexCoord tc = target.building != null ? target.building.Coord : target.unit.Coord;
                     int hpBefore = target.building != null ? target.building.Hp : target.unit.Hp;
                     GD.Print($"[Lan] 攻击 {striker.DefId}@{striker.Coord} -> {tc} 命中前HP={hpBefore}");
-                    NetSendAttack(striker.Coord, tc);
+                    NetSendAttack(striker.Coord, tc, striker.Id);
                     await ToSignal(GetTree().CreateTimer(1.6), SceneTreeTimer.SignalName.Timeout);
 
                     int hpAfter = target.building != null ? target.building.Hp : target.unit.Hp;
@@ -2325,7 +2488,7 @@ public partial class BattleScene
                 int rangeBefore = _state.MoveRange(mover).Count;
                 HexCoord dest = _state.MoveRange(mover).First();
                 GD.Print($"[Lan] 移动前 选中={_selUnit?.Id} 可移动格={rangeBefore}");
-                NetSendMove(mover.Coord, dest);
+                NetSendMove(mover.Coord, dest, mover.Id);
                 await ToSignal(GetTree().CreateTimer(0.5), SceneTreeTimer.SignalName.Timeout);
                 GD.Print($"[Lan] 移动后 选中={_selUnit?.Id} 可移动格={_state.MoveRange(mover).Count} " +
                          $"已移动={mover.Moved} 攻击目标={_state.AttackTargets(mover).Count()}");

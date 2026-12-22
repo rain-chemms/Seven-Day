@@ -214,17 +214,43 @@ public static class LanSession
             node.Multiplayer.MultiplayerPeer = Peer;
     }
 
-    /// <summary>本机在局域网里的 IPv4 地址（取第一个非回环地址）。</summary>
+    /// <summary>本机在局域网里的 IPv4 地址；优先选择常见的 Wi-Fi/局域网段。</summary>
     public static string LocalIpv4()
     {
         try
         {
+            var candidates = new List<string>();
             foreach (string addr in IP.GetLocalAddresses())
             {
                 string s = addr.ToString();
-                if (s.Contains('.') && !s.StartsWith("127.") && !s.StartsWith("169.254."))
+                if (s.Contains('.') && !s.StartsWith("127.") && !s.StartsWith("169.254.") &&
+                    !candidates.Contains(s))
+                    candidates.Add(s);
+            }
+
+            // Android 同时拥有移动数据和 Wi-Fi 时，优先展示局域网 Wi-Fi 地址。
+            foreach (string s in candidates)
+            {
+                if (s.StartsWith("192.168."))
                     return s;
             }
+            foreach (string s in candidates)
+            {
+                if (s.StartsWith("10."))
+                    return s;
+            }
+            foreach (string s in candidates)
+            {
+                if (s.StartsWith("172."))
+                {
+                    string[] parts = s.Split('.');
+                    if (parts.Length == 4 && int.TryParse(parts[1], out int second) &&
+                        second >= 16 && second <= 31)
+                        return s;
+                }
+            }
+            if (candidates.Count > 0)
+                return candidates[0];
         }
         catch
         {

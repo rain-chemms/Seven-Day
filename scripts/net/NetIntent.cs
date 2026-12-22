@@ -21,6 +21,9 @@ public enum NetIntentType
     Radar = 11,
     CarrierSpawn = 12,
     CardChoice = 13,
+    HandReorder = 14,
+    ExtraFire = 15,
+    ProduceToggle = 16,
 }
 
 /// <summary>
@@ -46,6 +49,9 @@ public sealed class NetIntent
     public int Q2 { get; set; }
     public int R2 { get; set; }
 
+    /// <summary>发起单位 id；同一格叠加多个单位时用于精确指定，0 表示旧协议回退按坐标查找。</summary>
+    public int UnitId { get; set; }
+
     /// <summary>卡 id（Spawn）。</summary>
     public string Card { get; set; } = "";
 
@@ -60,6 +66,12 @@ public sealed class NetIntent
 
     /// <summary>卡牌选择的下标列表。</summary>
     public int[] Picks { get; set; } = System.Array.Empty<int>();
+
+    /// <summary>手牌换位目标下标。</summary>
+    public int ToHand { get; set; }
+
+    /// <summary>产卡开关目标状态。</summary>
+    public bool Produce { get; set; }
 
     /// <summary>主机繁忙时暂存、待状态稳定后再校验的客户端动作（不参与网络序列化）。</summary>
     [JsonIgnore]
@@ -101,28 +113,42 @@ public sealed class NetIntent
         NoTarget = noTarget,
     };
 
-    public static NetIntent Dive(int actor, HexCoord at) => new()
+    public static NetIntent Dive(int actor, HexCoord at) => Dive(actor, 0, at);
+
+    public static NetIntent Dive(int actor, int unitId, HexCoord at) => new()
     {
-        T = (int)NetIntentType.Dive, A = actor, Q = at.Q, R = at.R,
+        T = (int)NetIntentType.Dive, A = actor, UnitId = unitId, Q = at.Q, R = at.R,
     };
 
-    public static NetIntent Radar(int actor, HexCoord at) => new()
+    public static NetIntent Radar(int actor, HexCoord at) => Radar(actor, 0, at);
+
+    public static NetIntent Radar(int actor, int unitId, HexCoord at) => new()
     {
-        T = (int)NetIntentType.Radar, A = actor, Q = at.Q, R = at.R,
+        T = (int)NetIntentType.Radar, A = actor, UnitId = unitId, Q = at.Q, R = at.R,
     };
 
-    public static NetIntent CarrierSpawn(int actor, HexCoord at, string cardId) => new()
+    public static NetIntent CarrierSpawn(int actor, HexCoord at, string cardId) =>
+        CarrierSpawn(actor, 0, at, cardId);
+
+    public static NetIntent CarrierSpawn(int actor, int unitId, HexCoord at, string cardId) => new()
     {
-        T = (int)NetIntentType.CarrierSpawn, A = actor, Q = at.Q, R = at.R, Card = cardId,
+        T = (int)NetIntentType.CarrierSpawn, A = actor, UnitId = unitId, Q = at.Q, R = at.R, Card = cardId,
     };
-    public static NetIntent Move(int actor, HexCoord from, HexCoord to) => new()
+    public static NetIntent Move(int actor, HexCoord from, HexCoord to) => Move(actor, 0, from, to);
+
+    public static NetIntent Move(int actor, int unitId, HexCoord from, HexCoord to) => new()
     {
-        T = (int)NetIntentType.Move, A = actor, Q2 = from.Q, R2 = from.R, Q = to.Q, R = to.R,
+        T = (int)NetIntentType.Move, A = actor, UnitId = unitId,
+        Q2 = from.Q, R2 = from.R, Q = to.Q, R = to.R,
     };
 
-    public static NetIntent Attack(int actor, HexCoord from, HexCoord target) => new()
+    public static NetIntent Attack(int actor, HexCoord from, HexCoord target) =>
+        Attack(actor, 0, from, target);
+
+    public static NetIntent Attack(int actor, int unitId, HexCoord from, HexCoord target) => new()
     {
-        T = (int)NetIntentType.Attack, A = actor, Q2 = from.Q, R2 = from.R, Q = target.Q, R = target.R,
+        T = (int)NetIntentType.Attack, A = actor, UnitId = unitId,
+        Q2 = from.Q, R2 = from.R, Q = target.Q, R = target.R,
     };
 
     public static NetIntent Spawn(int actor, HexCoord building, string cardId) => new()
@@ -145,6 +171,21 @@ public sealed class NetIntent
     public static NetIntent CardChoice(int actor, string choice, int[] picks) => new()
     {
         T = (int)NetIntentType.CardChoice, A = actor, Choice = choice, Picks = picks,
+    };
+
+    public static NetIntent HandReorder(int actor, int from, int to) => new()
+    {
+        T = (int)NetIntentType.HandReorder, A = actor, Hand = from, ToHand = to,
+    };
+
+    public static NetIntent ExtraFire(int actor, HexCoord coord) => new()
+    {
+        T = (int)NetIntentType.ExtraFire, A = actor, Q = coord.Q, R = coord.R,
+    };
+
+    public static NetIntent ProduceToggle(int actor, HexCoord coord, bool enabled) => new()
+    {
+        T = (int)NetIntentType.ProduceToggle, A = actor, Q = coord.Q, R = coord.R, Produce = enabled,
     };
 
     public static NetIntent Surrender(int actor) => new() { T = (int)NetIntentType.Surrender, A = actor };

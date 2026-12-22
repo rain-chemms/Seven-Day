@@ -264,6 +264,8 @@ public partial class BattleScene : Node3D
         _map.RefreshZones();
         _map.ShowRadiation(_state.RadiatedCells);
         _hud.Setup(_state);
+        if (NetMode && _state.CurrentPlayer == PlayerId.Player && HasPendingCardChoice)
+            CallDeferred(nameof(OpenPendingCardChoiceForLocal));
         if (!NetMode && OS.GetCmdlineUserArgs().Contains("--weather-now"))
         {
             _state.WeatherEnabled = true;
@@ -3895,7 +3897,7 @@ public partial class BattleScene : Node3D
 
         HexCoord to = _state.MoveRange(u).First(c => c != u.Coord);
         GD.Print($"[LanMove] host move unit={u.Id} {u.Coord}->{to}");
-        NetSendMove(u.Coord, to);
+        NetSendMove(u.Coord, to, u.Id);
     }
     /// <summary>调试：实际打出「强行军」，检查左上角效果图标与悬浮说明。</summary>
     private async void DemoAbility()
@@ -7061,8 +7063,11 @@ public partial class BattleScene : Node3D
                 break;
         }
 
-        RefreshAll();
-        CheckGameOver();
+        if (!_netReplaying)
+        {
+            RefreshAll();
+            CheckGameOver();
+        }
     }
 
     /// <summary>「世界如此变幻莫测」：5 张随机卡选 2 张。</summary>
@@ -7349,6 +7354,23 @@ public partial class BattleScene : Node3D
             return;
 
         _selCard = index;
+
+        // 联机拖牌也必须交给主机校验/广播，不能走本地 TryPlayCardAt。
+        if (NetMode)
+        {
+            if (NetBlockIfNotMyTurn())
+                return;
+            if (NetSendDeploy(index, coord))
+            {
+                _selCard = -1;
+                _hud.SetSelectedCard(-1);
+                _map.ClearHints();
+                ClearSelection();
+                RefreshAll();
+                return;
+            }
+        }
+
         TryPlayCardAt(index, coord);
     }
 
@@ -9071,7 +9093,10 @@ public partial class BattleScene : Node3D
     private ulong _healthDiagMs;
 
     private void OnCardReordered(int from, int to)
-    {        _state.MoveCardInHand(_state.Player, from, to);
+    {
+        if (NetSendHandReorder(from, to))
+            return;
+        _state.MoveCardInHand(_state.Player, from, to);
         if (_selCard == from)
             _selCard = to;
         else if (_selCard == to)
@@ -9556,7 +9581,7 @@ public partial class BattleScene : Node3D
             return;
         }
 
-        if (_state.Player.Hand.Count <= _state.PendingDiscard)
+        if (!NetMode && _state.Player.Hand.Count <= _state.PendingDiscard)
         {
             while (_state.PendingDiscard > 0 && _state.Player.Hand.Count > 0)
             {
@@ -9596,7 +9621,7 @@ public partial class BattleScene : Node3D
             return;
         }
 
-        if (_state.Player.Hand.Count <= 1)
+        if (!NetMode && _state.Player.Hand.Count <= 1)
         {
             _state.ResolveExhaustPick(_state.Player, 0);
             RefreshAll();
@@ -9642,6 +9667,11 @@ public partial class BattleScene : Node3D
 
         if (targets.Count <= 2)
         {
+            if (NetMode)
+            {
+                ConfirmCardChoice("retain", targets.ToArray());
+                return;
+            }
             foreach (int index in targets)
                 _state.GrantRetainAt(_state.Player, index);
             _state.PendingRetainPick = false;
@@ -9790,7 +9820,7 @@ public partial class BattleScene : Node3D
             return;
         }
 
-        if (_state.Player.Hand.Count <= 1)
+        if (!NetMode && _state.Player.Hand.Count <= 1)
         {
             _state.ResolveDuplicatePick(_state.Player, 0);
             RefreshAll();
@@ -10508,7 +10538,7 @@ public partial class BattleScene : Node3D
             {
                 UnitInst attacker = _selUnit;
 
-                if (NetSendAttack(attacker.Coord, coord))
+                if (NetSendAttack(attacker.Coord, coord, attacker.Id))
                 {
                     RefreshAll();
                     return;
@@ -10533,7 +10563,7 @@ public partial class BattleScene : Node3D
 
             if (_state.MoveRange(_selUnit).Contains(coord))
             {
-                if (NetSendMove(_selUnit.Coord, coord))
+                if (NetSendMove(_selUnit.Coord, coord, _selUnit.Id))
                 {
                     RefreshAll();
                     return;
@@ -10844,7 +10874,7 @@ public partial class BattleScene : Node3D
         if (_selUnit == null || _selUnit.Owner != PlayerId.Player)
             return;
 
-        if (NetSendDive(_selUnit.Coord))
+        if (NetSendDive(_selUnit.Coord, _selUnit.Id))
             return;
 
         if (!_state.ToggleSubmarineDive(_selUnit, out string error))
@@ -10866,7 +10896,7 @@ public partial class BattleScene : Node3D
         if (_selUnit == null || _selUnit.Owner != PlayerId.Player || _selUnit.DefId != "carrier")
             return;
 
-        if (NetSendRadar(_selUnit.Coord))
+        if (NetSendRadar(_selUnit.Coord, _selUnit.Id))
             return;
 
         if (!_state.UseCarrierRadar(_selUnit, out string error, out int revealed))
@@ -10933,6 +10963,8 @@ public partial class BattleScene : Node3D
         if (_selBuilding == null || _selBuilding.Owner != PlayerId.Player)
             return;
 
+        if (NetSendProduceToggle(_selBuilding.Coord, !_selBuilding.ProduceEnabled))
+            return;
         _selBuilding.ProduceEnabled = !_selBuilding.ProduceEnabled;
         ShowBuildingInfo(_selBuilding);
         RefreshAll();
@@ -10948,7 +10980,7 @@ public partial class BattleScene : Node3D
             if (_state.Phase != BattlePhase.PlayerTurn)
                 return;
 
-            if (NetSendCarrierSpawn(_carrierSpawn.Coord, cardId))
+            if (NetSendCarrierSpawn(_carrierSpawn.Coord, cardId, _carrierSpawn.Id))
                 return;
 
             UnitInst air = _state.TryCarrierSpawn(_carrierSpawn, cardId, out string airError);
@@ -11199,6 +11231,8 @@ public partial class BattleScene : Node3D
             return;
 
         BuildingInst b = _selBuilding;
+        if (NetSendExtraFire(b.Coord))
+            return;
         if (!_state.TryExtraFire(b, out string message))
         {
             _hud.Toast(message);
